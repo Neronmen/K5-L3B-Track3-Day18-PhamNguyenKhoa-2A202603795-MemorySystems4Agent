@@ -1,12 +1,19 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+import sys
+import tempfile
+import unicodedata
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+
+from tabulate import tabulate
 
 from agent_advanced import AdvancedAgent
 from agent_baseline import BaselineAgent
 from config import load_config
+from memory_store import estimate_tokens
 
 
 @dataclass
@@ -21,73 +28,197 @@ class BenchmarkRow:
 
 
 def load_conversations(path: Path) -> list[dict[str, Any]]:
-    """TODO CP4: read JSON conversations from disk."""
+    """Đọc conversations từ JSON (UTF-8)."""
 
-    raise NotImplementedError
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError(f"{path} must contain a JSON list of conversations")
+    return data
+
+
+def _norm(text: str) -> str:
+    return unicodedata.normalize("NFC", text).casefold()
 
 
 def recall_points(answer: str, expected: list[str]) -> float:
-    """TODO CP4: return 0 / 0.5 / 1 depending on how many expected facts appear."""
+    """1 nếu có đủ mọi chuỗi kỳ vọng, 0.5 nếu có một phần, 0 nếu không có / expected rỗng.
 
-    raise NotImplementedError
+    So khớp sau khi chuẩn hoá Unicode NFC và casefold.
+    """
+
+    if not expected:
+        return 0.0
+    haystack = _norm(answer)
+    found = sum(1 for item in expected if _norm(item) in haystack)
+    if found == len(expected):
+        return 1.0
+    return 0.5 if found else 0.0
+
+
+_UNCERTAIN = ("chưa có thông tin", "không biết", "không rõ", "chưa biết")
 
 
 def heuristic_quality(answer: str, expected: list[str]) -> float:
-    """TODO CP4: add a lightweight quality score for offline mode."""
+    """Quality 0–5 (heuristic offline, KHÔNG phải đánh giá ngữ nghĩa của LLM thật).
 
-    raise NotImplementedError
+    quality = 3 * (tỉ lệ chuỗi kỳ vọng xuất hiện)
+            + 1 * [0 < tokens(answer) <= 120]      (ngắn gọn, đúng style mong muốn)
+            + 1 * [answer không rỗng và không chứa cụm "chưa có thông tin"/"không biết"]
+    """
+
+    haystack = _norm(answer or "")
+    coverage = (sum(1 for item in expected if _norm(item) in haystack) / len(expected)) if expected else 0.0
+    concise = 1.0 if 0 < estimate_tokens(answer or "") <= 120 else 0.0
+    confident = 1.0 if haystack.strip() and not any(cue in haystack for cue in _UNCERTAIN) else 0.0
+    return round(max(0.0, min(5.0, 3 * coverage + concise + confident)), 2)
 
 
 def run_agent_benchmark(agent_name: str, agent, conversations: list[dict[str, Any]], config) -> BenchmarkRow:
-    """TODO CP4: evaluate one agent over many conversations.
+    """Chạy một agent qua mọi conversation theo giao thức thống nhất.
 
-    Pseudocode:
-    1. For each conversation: feed its turns, then immediately ask its recall questions.
-    2. Track `agent tokens only`.
-    3. Track `prompt tokens processed`.
-    4. Give EVERY recall question its own fresh thread. Include those turns in token totals.
-    5. Compute average recall and quality.
-    6. Record memory file growth and compaction count.
+    Mỗi conversation: nạp `turns` vào một training thread, rồi hỏi từng câu recall trong MỘT THREAD MỚI
+    riêng. Token/prompt/compaction cộng cả training lẫn recall thread. `expected_contains` chỉ đi vào
+    hàm chấm, không bao giờ đến agent.
     """
 
-    raise NotImplementedError
+    users = sorted({c["user_id"] for c in conversations})
+    size_before = {u: agent.memory_file_size(u) for u in users}
+    thread_ids: list[str] = []
+    recall_scores: list[float] = []
+    quality_scores: list[float] = []
+
+    for conv in conversations:
+        user_id = conv["user_id"]
+        train_thread = f"{conv['id']}::train"
+        thread_ids.append(train_thread)
+        for turn in conv["turns"]:
+            agent.reply(user_id, train_thread, turn)
+        for index, item in enumerate(conv.get("recall_questions", [])):
+            recall_thread = f"{conv['id']}::recall::{index}"
+            thread_ids.append(recall_thread)
+            answer = agent.reply(user_id, recall_thread, item["question"])["response"]
+            recall_scores.append(recall_points(answer, item["expected_contains"]))
+            quality_scores.append(heuristic_quality(answer, item["expected_contains"]))
+
+    growth = sum(agent.memory_file_size(u) - size_before[u] for u in users)
+    return BenchmarkRow(
+        agent_name=agent_name,
+        agent_tokens_only=sum(agent.token_usage(t) for t in thread_ids),
+        prompt_tokens_processed=sum(agent.prompt_token_usage(t) for t in thread_ids),
+        recall_score=round(sum(recall_scores) / len(recall_scores), 3) if recall_scores else 0.0,
+        response_quality=round(sum(quality_scores) / len(quality_scores), 2) if quality_scores else 0.0,
+        memory_growth_bytes=growth,
+        compactions=sum(agent.compaction_count(t) for t in thread_ids),
+    )
 
 
 def format_rows(rows: list[BenchmarkRow]) -> str:
-    """TODO CP4: print a markdown table or tabulated output."""
+    """Bảng markdown với đủ sáu chỉ số."""
 
-    raise NotImplementedError
+    headers = [
+        "Agent",
+        "Agent tokens only",
+        "Prompt tokens processed",
+        "Cross-session recall",
+        "Response quality",
+        "Memory growth (bytes)",
+        "Compactions",
+    ]
+    body = [
+        [
+            r.agent_name,
+            r.agent_tokens_only,
+            r.prompt_tokens_processed,
+            f"{r.recall_score:.3f}",
+            f"{r.response_quality:.2f}",
+            r.memory_growth_bytes,
+            r.compactions,
+        ]
+        for r in rows
+    ]
+    return tabulate(body, headers=headers, tablefmt="github")
+
+
+def _run_suite(config, conversations: list[dict[str, Any]]) -> list[BenchmarkRow]:
+    """Mỗi agent có thư mục state tạm riêng; xong là tự dọn."""
+
+    rows = []
+    for name, cls in (("Baseline", BaselineAgent), ("Advanced", AdvancedAgent)):
+        with tempfile.TemporaryDirectory(prefix="memlab-") as tmp:
+            suite_config = replace(config, state_dir=Path(tmp))
+            agent = cls(suite_config, force_offline=True)
+            rows.append(run_agent_benchmark(name, agent, conversations, suite_config))
+    return rows
+
+
+def _stats(conversations: list[dict[str, Any]]) -> str:
+    turns = sum(len(c["turns"]) for c in conversations)
+    questions = sum(len(c.get("recall_questions", [])) for c in conversations)
+    return f"{len(conversations)} conversation / {turns} lượt / {questions} câu recall"
+
+
+def _bonus_comparison(config) -> str:
+    """Đối chứng bonus B1 (confidence threshold) và B2 (memory decay), mỗi ca dùng state tạm riêng."""
+
+    lines = ["## Bonus — đối chứng B1 / B2", ""]
+
+    # B1: câu rào đón ("hình như ...") có confidence 0.4. Ngưỡng 0.7 loại, ngưỡng 0.3 ghi vào User.md.
+    rows = []
+    for threshold in (0.3, 0.7):
+        with tempfile.TemporaryDirectory(prefix="memlab-b1-") as tmp:
+            cfg = replace(config, state_dir=Path(tmp), confidence_threshold=threshold)
+            agent = AdvancedAgent(cfg, force_offline=True)
+            agent.reply("u", "t1", "Mình tên là Lan Anh. Mình ở Huế.")
+            agent.reply("u", "t1", "Hình như mình đang sống ở Hà Nội thì phải.")
+            answer = agent.reply("u", "t2", "Hiện tại mình đang ở đâu?")["response"]
+            rows.append([threshold, answer.replace("\n", " "), agent.memory_file_size("u")])
+    lines.append("B1 — Confidence threshold (câu rào đón có confidence 0.4):")
+    lines.append("")
+    lines.append(tabulate(rows, headers=["Threshold", "Trả lời nơi ở hiện tại", "User.md (bytes)"], tablefmt="github"))
+    lines.append("")
+
+    # B2: mối quan tâm chỉ nhắc 1 lần bị quên sau N lượt; fact cốt lõi (tên) không decay.
+    rows = []
+    for idle in (None, 3):
+        with tempfile.TemporaryDirectory(prefix="memlab-b2-") as tmp:
+            cfg = replace(config, state_dir=Path(tmp))
+            agent = AdvancedAgent(cfg, force_offline=True)
+            agent.decay_max_idle_turns = idle
+            agent.reply("u", "t1", "Mình tên là Lan Anh. Mình thích Rust.")
+            for _ in range(6):
+                agent.reply("u", "t1", "Hôm nay trời đẹp.")
+            answer = agent.reply("u", "t2", "Nhắc lại tên và mối quan tâm của mình.")["response"]
+            rows.append(["tắt" if idle is None else f"bật (idle>{idle} lượt)", answer.replace("\n", " "), agent.memory_file_size("u")])
+    lines.append("B2 — Memory decay (mối quan tâm 'Rust' chỉ nhắc 1 lần, sau đó 6 lượt không liên quan):")
+    lines.append("")
+    lines.append(tabulate(rows, headers=["Decay", "Trả lời", "User.md (bytes)"], tablefmt="github"))
+    return "\n".join(lines)
 
 
 def main() -> None:
-    """TODO CP4: run both benchmark suites.
+    """Chạy hai suite (Standard, Long-Context Stress) cho Baseline và Advanced, in hai bảng."""
 
-    Required benchmark sections:
-    - Standard benchmark from `lab/raw-data/conversations.json`
-    - Long-context stress benchmark from `lab/raw-data/advanced_long_context.json`
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
 
-    Compare:
-    - Baseline
-    - Advanced
+    root = Path(__file__).resolve().parents[2]
+    config = load_config(root)
+    suites = (
+        ("Standard", root / "lab/raw-data/conversations.json"),
+        ("Long-Context Stress", root / "lab/raw-data/advanced_long_context.json"),
+    )
+    print("# Benchmark — Baseline vs Advanced (offline, state tạm sạch cho từng suite)")
+    for title, path in suites:
+        conversations = load_conversations(path)
+        rows = _run_suite(config, conversations)
+        print(f"\n## {title}: {_stats(conversations)}\n")
+        print(format_rows(rows))
 
-    Keep the same output columns as listed in README.md:
-    - Agent tokens only
-    - Prompt tokens processed
-    - Cross-session recall
-    - Response quality
-    - Memory growth (bytes)
-    - Compactions
-    """
-
-    config = load_config(Path(__file__).resolve().parents[2])
-
-    # TODO CP4:
-    # - load both datasets from root/lab/raw-data
-    # - use tempfile.TemporaryDirectory and dataclasses.replace for isolated suite state
-    # - initialize baseline and advanced agents with force_offline=True
-    # - run benchmarks
-    # - print comparison tables
-    raise NotImplementedError
+    print("\nCông thức:")
+    print("- Recall: NFC + casefold; đủ mọi chuỗi kỳ vọng = 1, một phần = 0.5, không có = 0; trung bình theo câu recall.")
+    print("- Quality (0-5) = 3*tỉ lệ chuỗi kỳ vọng có mặt + 1*[0<token<=120] + 1*[không chứa 'chưa có thông tin'/'không biết'].")
+    print("- Token ước lượng = ceil(ký tự/4) cho cả hai agent; tính cả training lẫn recall thread.")
+    print("\n" + _bonus_comparison(config))
 
 
 if __name__ == "__main__":

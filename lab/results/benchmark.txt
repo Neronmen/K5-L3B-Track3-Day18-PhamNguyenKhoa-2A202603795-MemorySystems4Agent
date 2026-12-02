@@ -1,0 +1,36 @@
+# Benchmark — Baseline vs Advanced (offline, state tạm sạch cho từng suite)
+
+## Standard: 10 conversation / 101 lượt / 14 câu recall
+
+| Agent    |   Agent tokens only |   Prompt tokens processed |   Cross-session recall |   Response quality |   Memory growth (bytes) |   Compactions |
+|----------|---------------------|---------------------------|------------------------|--------------------|-------------------------|---------------|
+| Baseline |                2308 |                     10002 |                      0 |                  1 |                       0 |             0 |
+| Advanced |                2453 |                     21541 |                      1 |                  5 |                     510 |             0 |
+
+## Long-Context Stress: 1 conversation / 16 lượt / 3 câu recall
+
+| Agent    |   Agent tokens only |   Prompt tokens processed |   Cross-session recall |   Response quality |   Memory growth (bytes) |   Compactions |
+|----------|---------------------|---------------------------|------------------------|--------------------|-------------------------|---------------|
+| Baseline |                2623 |                     21375 |                      0 |                  1 |                       0 |             0 |
+| Advanced |                2643 |                      8649 |                      1 |                  5 |                     325 |            10 |
+
+Công thức:
+- Recall: NFC + casefold; đủ mọi chuỗi kỳ vọng = 1, một phần = 0.5, không có = 0; trung bình theo câu recall.
+- Quality (0-5) = 3*tỉ lệ chuỗi kỳ vọng có mặt + 1*[0<token<=120] + 1*[không chứa 'chưa có thông tin'/'không biết'].
+- Token ước lượng = ceil(ký tự/4) cho cả hai agent; tính cả training lẫn recall thread.
+
+## Bonus — đối chứng B1 / B2
+
+B1 — Confidence threshold (câu rào đón có confidence 0.4):
+
+|   Threshold | Trả lời nơi ở hiện tại   |   User.md (bytes) |
+|-------------|--------------------------|-------------------|
+|         0.3 | Nơi ở hiện tại: Hà Nội.  |                54 |
+|         0.7 | Nơi ở hiện tại: Huế.     |                50 |
+
+B2 — Memory decay (mối quan tâm 'Rust' chỉ nhắc 1 lần, sau đó 6 lượt không liên quan):
+
+| Decay             | Trả lời                                        |   User.md (bytes) |
+|-------------------|------------------------------------------------|-------------------|
+| tắt               | Tên: Lan Anh. Mối quan tâm: Rust.              |                50 |
+| bật (idle>3 lượt) | Tên: Lan Anh. Mối quan tâm: chưa có thông tin. |                58 |
