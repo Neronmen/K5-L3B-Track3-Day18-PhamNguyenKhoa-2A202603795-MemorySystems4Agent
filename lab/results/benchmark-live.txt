@@ -1,0 +1,22 @@
+# Live vs Offline — provider=gemini, model=gemini-3.5-flash-lite
+(throttle 4s/lượt; prompt tokens live = số token provider báo về khi có)
+
+## Standard (chỉ 2 conversation đầu): 2 conversation / 20 lượt / 3 câu recall
+
+| Agent              |   Agent tokens only |   Prompt tokens processed |   Cross-session recall |   Response quality |   Memory growth (bytes) |   Compactions |
+|--------------------|---------------------|---------------------------|------------------------|--------------------|-------------------------|---------------|
+| Baseline (offline) |                 412 |                      1719 |                      0 |                  1 |                       0 |             0 |
+| Advanced (offline) |                 412 |                      2800 |                      1 |                  5 |                     265 |             0 |
+| Baseline (live)    |                 822 |                      4910 |                      0 |                  1 |                       0 |             0 |
+| Advanced (live)    |                1198 |                      9303 |                      1 |                  5 |                     265 |             1 |
+
+## Long-Context Stress: 1 conversation / 16 lượt / 3 câu recall
+
+| Agent              |   Agent tokens only |   Prompt tokens processed |   Cross-session recall |   Response quality |   Memory growth (bytes) |   Compactions |
+|--------------------|---------------------|---------------------------|------------------------|--------------------|-------------------------|---------------|
+| Baseline (offline) |                2623 |                     21375 |                      0 |                  1 |                       0 |             0 |
+| Advanced (offline) |                2643 |                      8649 |                      1 |                  5 |                     325 |            10 |
+| Baseline (live)    |                4277 |                     37621 |                      0 |                  1 |                       0 |             0 |
+| Advanced (live)    |                5593 |                     17302 |                      1 |                  5 |                     325 |            28 |
+
+Lưu ý: live phụ thuộc model/quota; quality là heuristic so khớp chuỗi; chi phí xem phần báo cáo.

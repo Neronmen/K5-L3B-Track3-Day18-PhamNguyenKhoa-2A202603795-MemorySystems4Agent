@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -12,7 +14,28 @@ from memory_store import (
     estimate_tokens,
     extract_profile_updates,
 )
-from model_provider import build_chat_model
+from model_provider import build_chat_model, input_tokens_from_usage, message_text
+
+LIVE_SYSTEM_PROMPT = (
+    "Bạn là trợ lý AI. Trả lời ngắn gọn bằng tiếng Việt, chỉ dựa trên cuộc hội thoại được cung cấp. "
+    "Nếu chưa có thông tin thì nói là chưa biết. Khi fact mâu thuẫn, ưu tiên thông tin mới nhất."
+)
+
+
+def invoke_live(model, messages, retries: int = 6):
+    """Gọi model live với throttle (LIVE_MIN_INTERVAL_SECONDS) và retry khi bị rate limit / lỗi tạm thời."""
+
+    pause = float(os.getenv("LIVE_MIN_INTERVAL_SECONDS", "0") or 0)
+    for attempt in range(retries):
+        try:
+            if pause:
+                time.sleep(pause)
+            return model.invoke(messages)
+        except Exception:  # lỗi provider đa dạng: thử lại rồi báo lỗi gốc
+            if attempt == retries - 1:
+                raise
+            time.sleep(min(60.0, 5.0 * (2 ** attempt)))
+    raise RuntimeError("unreachable")
 
 
 @dataclass
@@ -32,10 +55,10 @@ class BaselineAgent:
         # Fact chỉ sống trong từng thread (within-session memory), không bao giờ ghi ra file.
         self._session_books: dict[str, dict] = {}
 
-        # (Tuỳ chọn, bonus) bật live mode khi config cho phép, ví dụ:
-        # if not force_offline and self.config.live_mode:
-        #     self.langchain_agent = self._maybe_build_langchain_agent()
+        # Bonus B3: chỉ bật live khi config cho phép và không bị ép offline.
         self.langchain_agent = None
+        if not force_offline and self.config.live_mode:
+            self.langchain_agent = self._maybe_build_langchain_agent()
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
         """Trả về response và số đếm token.
@@ -45,7 +68,8 @@ class BaselineAgent:
         - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
         """
 
-        # Live mode là bonus (không làm); luôn dùng đường offline xác định.
+        if self.langchain_agent is not None:
+            return self._reply_live(thread_id, message)
         return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
@@ -81,7 +105,28 @@ class BaselineAgent:
         session.prompt_tokens_processed += prompt_tokens
         return {"response": response, "prompt_tokens": prompt_tokens, "mode": "offline"}
 
-    def _maybe_build_langchain_agent(self):
-        """TUỲ CHỌN (bonus live mode) — không thực hiện trong bài này (B3 không làm)."""
+    def _reply_live(self, thread_id: str, message: str) -> dict[str, Any]:
+        """B3: model live trả lời chỉ dựa trên lịch sử của chính thread này (vẫn không có persistent memory)."""
 
-        raise NotImplementedError
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.messages.append({"role": "user", "content": message})
+        history = [
+            HumanMessage(content=m["content"]) if m["role"] == "user" else AIMessage(content=m["content"])
+            for m in session.messages
+        ]
+        result = invoke_live(self.langchain_agent, [SystemMessage(content=LIVE_SYSTEM_PROMPT), *history])
+        response = message_text(result).strip()
+        estimated = estimate_tokens(LIVE_SYSTEM_PROMPT) + sum(estimate_tokens(m["content"]) for m in session.messages)
+        reported = input_tokens_from_usage([result])
+        prompt_tokens = reported if reported is not None else estimated
+        session.messages.append({"role": "assistant", "content": response})
+        session.token_usage += estimate_tokens(message) + estimate_tokens(response)
+        session.prompt_tokens_processed += prompt_tokens
+        return {"response": response, "prompt_tokens": prompt_tokens, "mode": "live"}
+
+    def _maybe_build_langchain_agent(self):
+        """B3: chat model của provider đã cấu hình (Gemini/OpenAI/...) qua `build_chat_model`."""
+
+        return build_chat_model(self.config.model)

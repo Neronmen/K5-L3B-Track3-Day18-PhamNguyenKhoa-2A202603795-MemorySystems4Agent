@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unicodedata
@@ -195,9 +196,48 @@ def _bonus_comparison(config) -> str:
     return "\n".join(lines)
 
 
+def live_main(standard_conversations: int = 2) -> None:
+    """B3: so sánh offline và live (provider trong .env) trên cùng tập hội thoại nhỏ (tiết kiệm quota).
+
+    Chỉ in provider/model và số liệu; không bao giờ in API key. Cần `.env` với LLM_PROVIDER, LLM_MODEL, key.
+    """
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    root = Path(__file__).resolve().parents[2]
+    os.environ.pop("LAB_FORCE_OFFLINE", None)
+    os.environ.setdefault("LIVE_MIN_INTERVAL_SECONDS", "4")
+    config = load_config(root)
+    if not config.live_mode:
+        raise SystemExit("Live mode chưa bật: đặt LLM_PROVIDER, LLM_MODEL và API key trong .env (xem lab/config/env.example).")
+    print(f"# Live vs Offline — provider={config.model.provider}, model={config.model.model_name}")
+    print(f"(throttle {os.environ['LIVE_MIN_INTERVAL_SECONDS']}s/lượt; prompt tokens live = số token provider báo về khi có)\n")
+    stress = load_conversations(root / "lab/raw-data/advanced_long_context.json")
+    standard = load_conversations(root / "lab/raw-data/conversations.json")[:standard_conversations]
+    for title, conversations in (
+        (f"Standard (chỉ {len(standard)} conversation đầu)", standard),
+        ("Long-Context Stress", stress),
+    ):
+        print(f"## {title}: {_stats(conversations)}\n")
+        rows = []
+        for mode in ("offline", "live"):
+            for name, cls in (("Baseline", BaselineAgent), ("Advanced", AdvancedAgent)):
+                with tempfile.TemporaryDirectory(prefix="memlab-live-") as tmp:
+                    cfg = replace(config, state_dir=Path(tmp))
+                    agent = cls(cfg, force_offline=(mode == "offline"))
+                    row = run_agent_benchmark(f"{name} ({mode})", agent, conversations, cfg)
+                    rows.append(row)
+        print(format_rows(rows))
+        print()
+    print("Lưu ý: live phụ thuộc model/quota; quality là heuristic so khớp chuỗi; chi phí xem phần báo cáo.")
+
+
 def main() -> None:
     """Chạy hai suite (Standard, Long-Context Stress) cho Baseline và Advanced, in hai bảng."""
 
+    if "--live" in sys.argv:
+        live_main()
+        return
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 

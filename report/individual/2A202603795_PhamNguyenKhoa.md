@@ -6,7 +6,7 @@
 - MSSV: 2A202603795
 - Link repo: https://github.com/Neronmen/K5-L3B-Track3-Day18-PhamNguyenKhoa-2A202603795-MemorySystems4Agent
 - Commit code đã chạy log: `c5c0d5290e71bc048f7b92f7d95fc1c8a3c8b50f` (c5c0d52)
-- Môi trường: Windows 11, Python 3.13.15, venv `.venv`, `pytest 8.4.2`, `tabulate 0.9.0`, `python-dotenv 1.0.1`. Không dùng API key, mạng hay dịch vụ ngoài.
+- Môi trường: Windows 11, Python 3.13.15, venv `.venv`, `pytest 8.4.2`, `tabulate 0.9.0`, `python-dotenv 1.0.1`. Phần core/test/benchmark chính không dùng API key hay mạng; chỉ riêng bonus B3 có gọi Gemini (xem bên dưới).
 
 ```bash
 python -m venv .venv && source .venv/Scripts/activate
@@ -90,7 +90,26 @@ Ca ngoài dataset (`lab/tests/student/test_extra_cases.py`, 6 test): tên/thành
 
 **B2 — Memory decay (có làm).** Mỗi mục lưu số lần nhắc và lượt cuối. Khi bật `AdvancedAgent.decay_max_idle_turns`, mối quan tâm chỉ nhắc đúng 1 lần và im lặng quá N lượt sẽ bị quên; fact cốt lõi (tên, nơi ở, nghề, style...) và mục được nhắc ≥ 2 lần không bao giờ decay. Đối chứng thật trong `benchmark.txt` (nhắc "Rust" một lần, sau đó 6 lượt không liên quan): decay tắt → "Tên: Lan Anh. Mối quan tâm: Rust."; decay bật (idle > 3) → "Tên: Lan Anh. Mối quan tâm: chưa có thông tin.". Test xác định theo số lượt (không phụ thuộc đồng hồ): `test_b2_decay_forgets_stale_interest_but_keeps_core_facts`, `test_b2_decay_keeps_repeated_interest`. Nguy cơ: quên một sở thích vẫn còn đúng chỉ vì lâu không được nhắc, nên decay tắt mặc định và không bật trong benchmark chính.
 
-**B3 — Live mode: không thực hiện** (cần API key; không bắt buộc cho phần core).
+**B3 — Live mode (có làm).** Provider: Gemini, model `gemini-3.5-flash-lite` (free tier), cấu hình qua `.env` (`LLM_PROVIDER`, `LLM_MODEL`, `GEMINI_API_KEY`; `.env` nằm trong `.gitignore`, không commit). Code: cả hai agent bật live khi `not force_offline and config.live_mode`, dùng `build_chat_model(self.config.model)` có sẵn (`_maybe_build_langchain_agent`). *Baseline live* chỉ gửi lịch sử của chính thread đó; *Advanced live* vẫn dùng lớp memory của lab (extraction → `User.md` → compact) rồi đưa `<profile>`, `<summary>` và recent vào prompt cho model trả lời. Token prompt live lấy từ `usage_metadata` do provider báo về (fallback sang estimator). Có throttle `LIVE_MIN_INTERVAL_SECONDS` (4 giây) và retry khi bị rate limit. Core và test luôn offline: test ép `LAB_FORCE_OFFLINE=1`, nên người chấm không cần API key; `python lab/src/benchmark.py` (không có `--live`) vẫn cho kết quả offline y hệt trước.
+
+Tái hiện: `python -m pip install -r lab/config/requirements-live.txt` (hoặc `langchain langchain-core langchain-google-genai`), tạo `.env` theo `lab/config/env.example`, rồi `python lab/src/benchmark.py --live > lab/results/benchmark-live.txt`. Log đã kiểm tra: không chứa key (`grep` không thấy `AIza`/`api_key=`); log chỉ in provider và model.
+
+Đối chứng offline vs live trên cùng tập hội thoại (`lab/results/benchmark-live.txt`; Standard chỉ lấy 2 conversation đầu để tiết kiệm quota):
+
+| Suite | Agent | Agent tokens | Prompt tokens | Recall | Quality | Memory growth | Compactions |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Standard (2 conv) | Baseline offline | 412 | 1719 | 0 | 1 | 0 | 0 |
+| Standard (2 conv) | Advanced offline | 412 | 2800 | 1 | 5 | 265 | 0 |
+| Standard (2 conv) | Baseline live | 822 | 4910 | 0 | 1 | 0 | 0 |
+| Standard (2 conv) | Advanced live | 1198 | 9303 | 1 | 5 | 265 | 1 |
+| Stress | Baseline offline | 2623 | 21375 | 0 | 1 | 0 | 0 |
+| Stress | Advanced offline | 2643 | 8649 | 1 | 5 | 325 | 10 |
+| Stress | Baseline live | 4277 | 37621 | 0 | 1 | 0 | 0 |
+| Stress | Advanced live | 5593 | 17302 | 1 | 5 | 325 | 28 |
+
+Nhận xét: (1) kết luận không đổi giữa offline và live: Advanced giữ recall 1.0, Baseline 0; ở Stress Advanced vẫn xử lý ít prompt hơn Baseline (17 302 so với 37 621, giảm ~54%). (2) Live tốn hơn rõ rệt: model trả lời dài hơn câu offline nên agent tokens tăng (Stress Advanced 2 643 → 5 593), và prompt tokens là số token thật do provider đếm nên lớn hơn estimator `len/4`; câu dài cũng làm compact xảy ra nhiều hơn (10 → 28). (3) Memory growth giống hệt offline vì lớp ghi `User.md` là code của lab, không phụ thuộc model. (4) Quality/recall vẫn là heuristic so khớp chuỗi trên một lần chạy, không phải đánh giá ngữ nghĩa và không có tính lặp lại như offline (model có tính ngẫu nhiên, free tier có thể đổi hành vi).
+
+Chi phí và rủi ro: free tier không tốn tiền nhưng bị giới hạn RPM/quota nên phải throttle (~38 lượt/agent cho Stress và chạy mất vài phút); với bản trả phí, chi phí tỉ lệ với tổng prompt token ở bảng trên, nên Baseline thread dài tốn gấp ~2,2 lần Advanced ở Stress. Rủi ro: dữ liệu hội thoại được gửi tới nhà cung cấp (chỉ dùng dữ liệu mẫu của lab, không dùng thông tin cá nhân thật); model có thể bịa hoặc lẫn fact cũ/mới dù profile đúng; key phải giữ ngoài repo (`.env`).
 
 **Tự chấm (phỏng theo `docs/RUBRIC.md`, có bằng chứng log):**
 
@@ -107,12 +126,12 @@ Ca ngoài dataset (`lab/tests/student/test_extra_cases.py`, 6 test): tên/thành
 | C9 | test cá nhân | 5/5 |
 | C10 | báo cáo và bằng chứng | 10/10 |
 | | **Bắt buộc** | **100/100** |
-| B1 / B2 / B3 | bonus | 3/3 · 3/3 · 0/4 → **6/10** |
+| B1 / B2 / B3 | bonus | 3/3 · 3/3 · 4/4 → **10/10** |
 
-Phần còn thiếu / hạn chế: không có live mode (B3); trích fact bằng luật nên chưa phủ hết cách diễn đạt; người chấm vẫn có thể hạ điểm theo nhận định đọc code và vấn đáp, tự chấm chỉ là ước lượng của tôi.
+Phần còn thiếu / hạn chế: live chỉ chạy trên một model và tập con Standard (2 conversation) do quota free tier, một lần chạy nên không lặp lại được như offline; trích fact bằng luật nên chưa phủ hết cách diễn đạt; người chấm vẫn có thể hạ điểm theo nhận định đọc code và vấn đáp, tự chấm chỉ là ước lượng của tôi.
 
 ## AI, tài liệu tham khảo và khó khăn
 
 - **Công cụ AI:** Claude Code (Anthropic) hỗ trợ đọc đề, thiết kế và sinh bản nháp code, test và báo cáo. Tôi chịu trách nhiệm chạy lại toàn bộ lệnh, đối chiếu log, đọc hồ sơ `User.md` do agent sinh ra để kiểm tra fact sai, và có thể giải thích từng hàm. Mọi số liệu trong báo cáo này được sao từ log chạy thật ở `lab/results/`, không có bảng ví dụ nào được dùng thay thế.
 - **Nguồn tham khảo:** `README.md`, `docs/contracts.md`, `docs/CHECKPOINTS.md`, `docs/RUBRIC.md`, `docs/student_guide.md`, `docs/exercises.md` và test cố định trong `lab/tests/autograder/` (chỉ đọc, không sửa; `check_frozen.py` báo `FROZEN OK: 39/39`).
-- **Khó khăn và quyết định:** (1) tách "nơi ở" khỏi "nơi đi họp"/câu đùa mà không viết rule riêng cho dataset: chọn ràng buộc theo giới từ đứng ngay trước địa danh và loại theo từng mệnh đề; (2) không để từ `yêu thích` kích hoạt luật `thích` (lỗi đã nêu ở trên); (3) để Baseline vẫn trả lời đúng trong thread hiện tại nhưng không chạm đĩa, giữ phép so sánh có nghĩa; (4) ghi log bằng Git Bash `tee` (UTF-8) thay vì `Tee-Object` của PowerShell 5.1 vì ra UTF-16.
+- **Khó khăn và quyết định:** (1) tách "nơi ở" khỏi "nơi đi họp"/câu đùa mà không viết rule riêng cho dataset: chọn ràng buộc theo giới từ đứng ngay trước địa danh và loại theo từng mệnh đề; (2) không để từ `yêu thích` kích hoạt luật `thích` (lỗi đã nêu ở trên); (3) để Baseline vẫn trả lời đúng trong thread hiện tại nhưng không chạm đĩa, giữ phép so sánh có nghĩa; (4) live: Gemini free tier cần throttle và model 3.5 flash lite bỏ qua tham số `temperature` (có cảnh báo), nên kết quả live không xác định; (5) ghi log bằng Git Bash `tee` (UTF-8) thay vì `Tee-Object` của PowerShell 5.1 vì ra UTF-16.
