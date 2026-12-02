@@ -5,7 +5,7 @@
 - Họ và tên: Phạm Nguyên Khoa
 - MSSV: 2A202603795
 - Link repo: https://github.com/Neronmen/K5-L3B-Track3-Day18-PhamNguyenKhoa-2A202603795-MemorySystems4Agent
-- Commit code đã chạy log: `c5c0d5290e71bc048f7b92f7d95fc1c8a3c8b50f` (c5c0d52)
+- Commit code đã chạy log: `702aaab` (code + log core/student/benchmark; log được chạy lại ở code này, kết quả offline không đổi so với `c5c0d52`)
 - Môi trường: Windows 11, Python 3.13.15, venv `.venv`, `pytest 8.4.2`, `tabulate 0.9.0`, `python-dotenv 1.0.1`. Phần core/test/benchmark chính không dùng API key hay mạng; chỉ riêng bonus B3 có gọi Gemini (xem bên dưới).
 
 ```bash
@@ -40,7 +40,7 @@ Log thật nằm ở `lab/results/`: `check-frozen.txt`, `pytest-core.txt`, `pyt
 
 ## Hai bảng benchmark CP4
 
-Dán từ `lab/results/benchmark.txt` (log chạy thật ở commit `c5c0d52`; lần chạy 2 giống hệt):
+Dán từ `lab/results/benchmark.txt` (log chạy thật, commit `702aaab`; lần chạy 2 giống hệt):
 
 **Standard — 10 conversation / 101 lượt / 14 câu recall**
 
